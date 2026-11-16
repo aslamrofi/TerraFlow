@@ -6,6 +6,7 @@ import org.springdemo.terraflow.dto.WeatherDTO;
 import org.springdemo.terraflow.model.WeatherData;
 import org.springdemo.terraflow.repository.WeatherRepository;
 import org.springdemo.terraflow.service.WeatherService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -33,13 +34,16 @@ public class WeatherServiceImpl implements WeatherService {
 
     private static final String FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
     private static final String GEOCODE_URL = "https://nominatim.openstreetmap.org/reverse";
-    // Nominatim requires an identifying User-Agent. Put your real contact email here.
-    private static final String USER_AGENT = "TerraFlow/0.0.1 (your-email@example.com)";
     private static final Duration SAVE_EVERY = Duration.ofMinutes(30);
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE =
             new ParameterizedTypeReference<>() {};
 
     private final WeatherRepository weatherRepository;
+
+    // Nominatim requires an identifying User-Agent with a real contact.
+    // Set TERRAFLOW_CONTACT_EMAIL (env var) or terraflow.contact-email (property).
+    @Value("${terraflow.contact-email:your-email@example.com}")
+    private String contactEmail;
     private final RestClient http = buildClient();
 
     private static RestClient buildClient() {
@@ -179,7 +183,7 @@ public class WeatherServiceImpl implements WeatherService {
             Map<String, Object> geo = http.get()
                     .uri(GEOCODE_URL + "?format=jsonv2&zoom=14&addressdetails=1&accept-language=en&lat={lat}&lon={lon}",
                             lat, lon)
-                    .header("User-Agent", USER_AGENT)
+                    .header("User-Agent", "TerraFlow/0.0.1 (" + contactEmail + ")")
                     .retrieve()
                     .body(MAP_TYPE);
             if (geo != null && geo.get("address") instanceof Map<?, ?> addr) {
