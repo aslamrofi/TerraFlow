@@ -37,7 +37,13 @@ public class WeatherController {
                 model.addAttribute("error", "Those coordinates are not valid.");
             } catch (Exception e) {
                 log.error("Weather lookup failed", e);
-                model.addAttribute("error", "Could not reach the weather service. Please try again in a moment.");
+                Throwable root = e;
+                while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+                String why = e.getClass().getSimpleName() + ": " + e.getMessage()
+                        + (root != e ? " | cause: " + root.getClass().getSimpleName() + ": " + root.getMessage() : "");
+                if (why.length() > 300) why = why.substring(0, 300);
+                // TEMPORARY diagnostic detail - remove once the Render weather issue is solved.
+                model.addAttribute("error", "Could not reach the weather service. Please try again in a moment. [" + why + "]");
             }
         } else {
             model.addAttribute("needsLocation", true);
