@@ -24,6 +24,12 @@ public class SecurityConfig {
                                            UsernameOnlyAuthenticationProvider usernameOnlyProvider) throws Exception {
         http
                 .authenticationProvider(usernameOnlyProvider)
+                .headers(headers -> headers
+                        .frameOptions(frameOptions -> frameOptions.disable())
+                        .contentSecurityPolicy(csp -> csp.policyDirectives(
+                                "frame-ancestors 'self' https://www.figma.com https://figma.com"
+                        ))
+                )
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/css/**", "/js/**", "/images/**", "/favicon.ico", "/login").permitAll()
                         .requestMatchers("/settings/**").hasAnyRole("FARMER", "ADMIN", "EXTENSION_OFFICER")

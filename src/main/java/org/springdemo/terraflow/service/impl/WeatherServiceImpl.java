@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 import java.net.http.HttpClient;
@@ -44,6 +45,11 @@ public class WeatherServiceImpl implements WeatherService {
     // Set TERRAFLOW_CONTACT_EMAIL (env var) or terraflow.contact-email (property).
     @Value("${terraflow.contact-email:your-email@example.com}")
     private String contactEmail;
+
+    // Optional fallback provider used when Open-Meteo refuses (e.g. 429 on shared cloud IPs).
+    // Free key from https://www.weatherapi.com ; set WEATHERAPI_KEY (env var).
+    @Value("${weatherapi.key:}")
+    private String weatherApiKey;
     private final RestClient http = buildClient();
 
     private static RestClient buildClient() {
@@ -58,6 +64,21 @@ public class WeatherServiceImpl implements WeatherService {
         if (Double.isNaN(lat) || Double.isNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
             throw new IllegalArgumentException("Invalid coordinates");
         }
+        try {
+            return fromOpenMeteo(lat, lon, place);
+        } catch (RuntimeException primary) {
+            if (weatherApiKey == null || weatherApiKey.isBlank()) throw primary;
+            log.warn("Open-Meteo failed ({}), falling back to WeatherAPI.com", primary.getMessage());
+            try {
+                return fromWeatherApi(lat, lon, place);
+            } catch (RuntimeException fallback) {
+                fallback.addSuppressed(primary);
+                throw fallback;
+            }
+        }
+    }
+
+    private WeatherDTO fromOpenMeteo(double lat, double lon, String place) {
         String latS = String.format(Locale.ROOT, "%.4f", lat);
         String lonS = String.format(Locale.ROOT, "%.4f", lon);
 
@@ -121,6 +142,85 @@ public class WeatherServiceImpl implements WeatherService {
         return List.of();
     }
 
+    // ---- WeatherAPI.com fallback ---------------------------------------
+
+    private WeatherDTO fromWeatherApi(double lat, double lon, String place) {
+        String latS = String.format(Locale.ROOT, "%.4f", lat);
+        String lonS = String.format(Locale.ROOT, "%.4f", lon);
+        Map<String, Object> body;
+        try {
+            body = http.get()
+                    .uri("https://api.weatherapi.com/v1/forecast.json?key={key}&q={lat},{lon}&days=6&aqi=no&alerts=no",
+                            weatherApiKey, latS, lonS)
+                    .retrieve()
+                    .body(MAP_TYPE);
+        } catch (Exception e) {
+            // never leak the API key (it is part of the request URL) into logs or the page
+            String msg = String.valueOf(e.getMessage()).replace(weatherApiKey, "***");
+            throw new IllegalStateException("WeatherAPI fallback failed: " + e.getClass().getSimpleName() + ": " + msg);
+        }
+        if (body == null || !(body.get("current") instanceof Map<?, ?> cur)) {
+            throw new IllegalStateException("Empty response from WeatherAPI");
+        }
+
+        List<WeatherDTO.ForecastDay> forecast = new ArrayList<>();
+        if (body.get("forecast") instanceof Map<?, ?> fc && fc.get("forecastday") instanceof List<?> days) {
+            for (int i = 1; i < days.size(); i++) { // index 0 is today
+                if (days.get(i) instanceof Map<?, ?> d && d.get("day") instanceof Map<?, ?> day) {
+                    Map<?, ?> cond = day.get("condition") instanceof Map<?, ?> c ? c : Map.of();
+                    Integer code = toInt(cond.get("code"));
+                    forecast.add(WeatherDTO.ForecastDay.builder()
+                            .date(LocalDate.parse(String.valueOf(d.get("date"))))
+                            .condition(cond.get("text") != null ? String.valueOf(cond.get("text")).strip() : "Unknown")
+                            .icon(weatherApiIcon(code))
+                            .minTemp(toDouble(day.get("mintemp_c")))
+                            .maxTemp(toDouble(day.get("maxtemp_c")))
+                            .build());
+                }
+            }
+        }
+
+        Map<?, ?> cond = cur.get("condition") instanceof Map<?, ?> c ? c : Map.of();
+        Integer code = toInt(cond.get("code"));
+        String name = (place != null && !place.isBlank()) ? place : null;
+        if (name == null && body.get("location") instanceof Map<?, ?> loc) {
+            name = firstNonBlank(loc, "name", "region", "country");
+        }
+
+        WeatherDTO dto = WeatherDTO.builder()
+                .location(name != null ? name : latS + ", " + lonS)
+                .latitude(lat)
+                .longitude(lon)
+                .temperature(toDouble(cur.get("temp_c")))
+                .condition(cond.get("text") != null ? String.valueOf(cond.get("text")).strip() : "Unknown")
+                .icon(weatherApiIcon(code))
+                .humidity(toInt(cur.get("humidity")))
+                .windSpeed(toDouble(cur.get("wind_kph")))
+                .rainfall(toDouble(cur.get("precip_mm")))
+                .forecast(forecast)
+                .build();
+
+        saveSnapshot(dto);
+        return dto;
+    }
+
+    private static String weatherApiIcon(Integer code) {
+        if (code == null) return "bi-cloud";
+        return switch (code) {
+            case 1000 -> "bi-sun";
+            case 1003 -> "bi-cloud-sun";
+            case 1006, 1009 -> "bi-clouds";
+            case 1030, 1135, 1147 -> "bi-cloud-fog2";
+            case 1072, 1150, 1153, 1168, 1171 -> "bi-cloud-drizzle";
+            case 1195, 1201, 1243, 1246 -> "bi-cloud-rain-heavy";
+            case 1063, 1180, 1183, 1186, 1189, 1192, 1198, 1240 -> "bi-cloud-rain";
+            case 1087, 1273, 1276, 1279, 1282 -> "bi-cloud-lightning-rain";
+            case 1066, 1069, 1114, 1117, 1204, 1207, 1210, 1213, 1216, 1219, 1222, 1225, 1237,
+                 1249, 1252, 1255, 1258, 1261, 1264 -> "bi-cloud-snow";
+            default -> "bi-cloud";
+        };
+    }
+
     // ---- helpers -------------------------------------------------------
 
     private Map<String, Object> fetchWithRetry(String latS, String lonS) {
@@ -135,6 +235,8 @@ public class WeatherServiceImpl implements WeatherService {
                                 latS, lonS)
                         .retrieve()
                         .body(MAP_TYPE);
+            } catch (HttpClientErrorException.TooManyRequests e) {
+                throw e; // retrying a rate limit only makes it worse
             } catch (Exception e) {
                 last = (e instanceof RuntimeException re) ? re : new RuntimeException(e);
                 log.warn("Weather fetch attempt {} failed: {}", attempt, e.getMessage());
